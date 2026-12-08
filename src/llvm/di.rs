@@ -1,9 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{
-        HashMap, HashSet,
-        hash_map::{DefaultHasher, Entry},
-    },
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::Hasher as _,
     io::Write as _,
     ptr,
@@ -210,35 +207,33 @@ impl<'ctx> DISanitizer<'ctx> {
         export_symbols: &HashSet<Cow<'_, [u8]>>,
     ) -> Result<HashMap<u64, LLVMMetadataRef>, String> {
         let mut replace = HashMap::new();
+        let mut subprograms = HashSet::new();
 
         for mut function in self
             .module
             .functions()
             .map(|value| unsafe { Function::from_value_ref(value) })
         {
-            if export_symbols.contains(function.name()) {
-                continue;
-            }
-
             if unsafe { LLVMIsDeclaration(function.value_ref) != 0 } {
                 continue;
             }
 
-            // Skip functions that don't have subprograms.
-            let Some(mut subprogram) = function.subprogram(self.context.as_mut_ptr()) else {
+            let Some(mut subprogram) = function.subprogram(self.context.as_mut_ptr())? else {
                 continue;
             };
-
             let key = subprogram.value_ref as u64;
-            let Entry::Vacant(replacement) = replace.entry(key) else {
+            if !subprograms.insert(key) {
                 return Err("function debug information shares a subprogram".into());
-            };
-            let Some(scope) = subprogram.scope() else {
-                return Err("function debug information has no scope".into());
-            };
-            let Some(ty) = subprogram.ty() else {
-                return Err("function debug information has no type".into());
-            };
+            }
+
+            if export_symbols.contains(function.name()) {
+                continue;
+            }
+            let scope = subprogram.scope()?;
+            let ty = subprogram.ty()?;
+            let file = subprogram.file()?;
+            let unit = subprogram.unit()?;
+            let retained_nodes = subprogram.retained_nodes()?;
 
             // Create a new subprogram that has DISPFlagLocalToUnit set, so the BTF backend emits it
             // with linkage=static
@@ -247,7 +242,7 @@ impl<'ctx> DISanitizer<'ctx> {
                 scope,
                 subprogram.name(),
                 subprogram.linkage_name(),
-                subprogram.file(),
+                file,
                 subprogram.line(),
                 ty,
                 true,
@@ -267,14 +262,14 @@ impl<'ctx> DISanitizer<'ctx> {
 
             // There's no way to set the unit with LLVMDIBuilderCreateFunction
             // so we set it after creation.
-            if let Some(unit) = subprogram.unit() {
+            if let Some(unit) = unit {
                 new_program.set_unit(unit);
             }
 
             // Add retained nodes from the old program. This is needed to preserve local debug
             // variables, including function arguments which otherwise become "anon". See
             // LLVMDIBuilderFinalizeSubprogram and DISubprogram::replaceRetainedNodes.
-            if let Some(retained_nodes) = subprogram.retained_nodes() {
+            if let Some(retained_nodes) = retained_nodes {
                 new_program.set_retained_nodes(retained_nodes);
             }
 
@@ -285,7 +280,7 @@ impl<'ctx> DISanitizer<'ctx> {
                 unsafe { LLVMMDNodeInContext2(self.context.as_mut_ptr(), ptr::null_mut(), 0) };
             subprogram.set_retained_nodes(empty_node);
 
-            let _ = replacement.insert(unsafe { LLVMValueAsMetadata(new_program.value_ref) });
+            let _ = replace.insert(key, unsafe { LLVMValueAsMetadata(new_program.value_ref) });
         }
 
         Ok(replace)

@@ -730,8 +730,6 @@ where
     // programs and maps and remove dead code.
 
     if *btf {
-        // Verify metadata kinds before the sanitizer uses typed LLVM accessors.
-        llvm::verify_module(module).map_err(LinkerError::DebugInfoError)?;
         llvm::DISanitizer::new(context, module)
             .run(&export_symbols)
             .map_err(LinkerError::DebugInfoError)?;

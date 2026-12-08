@@ -2,13 +2,14 @@ use std::marker::PhantomData;
 
 use llvm_sys::{
     core::{
-        LLVMCountParams, LLVMDisposeValueMetadataEntries, LLVMGetNumOperands, LLVMGetOperand,
-        LLVMGetParam, LLVMGlobalCopyAllMetadata, LLVMIsAFunction, LLVMIsAGlobalObject,
-        LLVMIsAInstruction, LLVMIsAMDNode, LLVMIsAUser, LLVMMDStringInContext2,
-        LLVMMetadataAsValue, LLVMPrintValueToString, LLVMReplaceMDNodeOperandWith,
-        LLVMValueAsMetadata, LLVMValueMetadataEntriesGetKind, LLVMValueMetadataEntriesGetMetadata,
+        LLVMCountParams, LLVMDisposeValueMetadataEntries, LLVMGetMDKindIDInContext,
+        LLVMGetNumOperands, LLVMGetOperand, LLVMGetParam, LLVMGlobalCopyAllMetadata,
+        LLVMIsAFunction, LLVMIsAGlobalObject, LLVMIsAInstruction, LLVMIsAMDNode, LLVMIsAUser,
+        LLVMMDStringInContext2, LLVMMetadataAsValue, LLVMPrintValueToString,
+        LLVMReplaceMDNodeOperandWith, LLVMValueAsMetadata, LLVMValueMetadataEntriesGetKind,
+        LLVMValueMetadataEntriesGetMetadata,
     },
-    debuginfo::{LLVMGetMetadataKind, LLVMGetSubprogram, LLVMMetadataKind, LLVMSetSubprogram},
+    debuginfo::{LLVMGetMetadataKind, LLVMMetadataKind, LLVMSetSubprogram},
     prelude::{
         LLVMBasicBlockRef, LLVMContextRef, LLVMMetadataRef, LLVMValueMetadataEntry, LLVMValueRef,
     },
@@ -273,11 +274,33 @@ impl<'ctx> Function<'ctx> {
         self.value_ref.basic_blocks_iter()
     }
 
-    pub(crate) fn subprogram(&self, context: LLVMContextRef) -> Option<DISubprogram<'ctx>> {
-        let subprogram = unsafe { LLVMGetSubprogram(self.value_ref) };
-        (!subprogram.is_null()).then(|| unsafe {
-            DISubprogram::from_value_ref(LLVMMetadataAsValue(context, subprogram))
-        })
+    pub(crate) fn subprogram(
+        &self,
+        context: LLVMContextRef,
+    ) -> Result<Option<DISubprogram<'ctx>>, &'static str> {
+        let Some(entries) = MetadataEntries::new(self.value_ref) else {
+            return Ok(None);
+        };
+        let dbg = b"dbg";
+        let kind = unsafe {
+            LLVMGetMDKindIDInContext(
+                context,
+                dbg.as_ptr().cast(),
+                u32::try_from(dbg.len()).unwrap(),
+            )
+        };
+        let Some((metadata, _)) = entries.iter().find(|&(_, id)| id == kind) else {
+            return Ok(None);
+        };
+        if !matches!(
+            unsafe { LLVMGetMetadataKind(metadata) },
+            LLVMMetadataKind::LLVMDISubprogramMetadataKind
+        ) {
+            return Err("function debug attachment is not a subprogram");
+        }
+        Ok(Some(unsafe {
+            DISubprogram::from_value_ref(LLVMMetadataAsValue(context, metadata))
+        }))
     }
 
     pub(crate) fn set_subprogram(&mut self, subprogram: &DISubprogram<'_>) {

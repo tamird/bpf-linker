@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, slice};
+use std::{marker::PhantomData, mem::discriminant, ptr, slice};
 
 use gimli::DwTag;
 use llvm_sys::{
@@ -7,18 +7,21 @@ use llvm_sys::{
         LLVMValueAsMetadata,
     },
     debuginfo::{
-        LLVMDIFlags, LLVMDIScopeGetFile, LLVMDISubprogramGetLine, LLVMDITypeGetFlags,
-        LLVMDITypeGetName, LLVMDITypeGetOffsetInBits, LLVMGetDINodeTag,
+        LLVMDIFlags, LLVMDISubprogramGetLine, LLVMDITypeGetFlags, LLVMDITypeGetName,
+        LLVMDITypeGetOffsetInBits, LLVMGetDINodeTag, LLVMGetMetadataKind, LLVMMetadataKind,
     },
     prelude::{LLVMMetadataRef, LLVMValueRef},
 };
 
 use crate::llvm::{LLVMContext, LLVMGetMDString, types::ir::Metadata};
 
-fn mdstring<'a>(mdstring: LLVMValueRef) -> &'a [u8] {
+fn mdstring<'a>(mdstring: LLVMValueRef) -> Option<&'a [u8]> {
+    if mdstring.is_null() {
+        return None;
+    }
     let mut len = 0;
     let ptr = unsafe { LLVMGetMDString(mdstring, &mut len) };
-    unsafe { slice::from_raw_parts(ptr.cast(), len as usize) }
+    (!ptr.is_null()).then(|| unsafe { slice::from_raw_parts(ptr.cast(), len as usize) })
 }
 
 /// Returns a DWARF tag for the given debug info node.
@@ -216,6 +219,7 @@ impl DICompositeType<'_> {
 /// to the operand indices within metadata nodes.
 #[repr(u32)]
 enum DISubprogramOperand {
+    File = 0,
     Scope = 1,
     Name = 2,
     LinkageName = 3,
@@ -249,23 +253,52 @@ impl DISubprogram<'_> {
     /// Returns the name of the subprogram.
     pub(crate) fn name(&self) -> Option<&[u8]> {
         let operand = unsafe { LLVMGetOperand(self.value_ref, DISubprogramOperand::Name as u32) };
-        (!operand.is_null()).then(|| mdstring(operand))
+        mdstring(operand)
     }
 
     /// Returns the linkage name of the subprogram.
     pub(crate) fn linkage_name(&self) -> Option<&[u8]> {
         let operand =
             unsafe { LLVMGetOperand(self.value_ref, DISubprogramOperand::LinkageName as u32) };
-        (!operand.is_null()).then(|| mdstring(operand))
+        mdstring(operand)
     }
 
-    pub(crate) fn ty(&self) -> Option<LLVMMetadataRef> {
-        let operand = unsafe { LLVMGetOperand(self.value_ref, DISubprogramOperand::Ty as u32) };
-        (!operand.is_null()).then(|| unsafe { LLVMValueAsMetadata(operand) })
+    fn operand(&self, index: DISubprogramOperand) -> Option<LLVMMetadataRef> {
+        let value = unsafe { LLVMGetOperand(self.value_ref, index as u32) };
+        (!value.is_null()).then(|| unsafe { LLVMValueAsMetadata(value) })
     }
 
-    pub(crate) fn file(&self) -> LLVMMetadataRef {
-        unsafe { LLVMDIScopeGetFile(LLVMValueAsMetadata(self.value_ref)) }
+    fn typed_operand(
+        &self,
+        index: DISubprogramOperand,
+        kind: LLVMMetadataKind,
+        error: &'static str,
+    ) -> Result<Option<LLVMMetadataRef>, &'static str> {
+        let value = self.operand(index);
+        if value.is_some_and(|value| {
+            discriminant(&unsafe { LLVMGetMetadataKind(value) }) != discriminant(&kind)
+        }) {
+            return Err(error);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn ty(&self) -> Result<LLVMMetadataRef, &'static str> {
+        self.typed_operand(
+            DISubprogramOperand::Ty,
+            LLVMMetadataKind::LLVMDISubroutineTypeMetadataKind,
+            "function debug information type is not a subroutine type",
+        )?
+        .ok_or("function debug information has no type")
+    }
+
+    pub(crate) fn file(&self) -> Result<LLVMMetadataRef, &'static str> {
+        self.typed_operand(
+            DISubprogramOperand::File,
+            LLVMMetadataKind::LLVMDIFileMetadataKind,
+            "function debug information file is not a DIFile",
+        )
+        .map(|file| file.unwrap_or(ptr::null_mut()))
     }
 
     pub(crate) fn line(&self) -> u32 {
@@ -287,18 +320,41 @@ impl DISubprogram<'_> {
         )
     }
 
-    pub(crate) fn scope(&self) -> Option<LLVMMetadataRef> {
-        unsafe {
-            let operand = LLVMGetOperand(self.value_ref, DISubprogramOperand::Scope as u32);
-            (!operand.is_null()).then(|| LLVMValueAsMetadata(operand))
+    pub(crate) fn scope(&self) -> Result<LLVMMetadataRef, &'static str> {
+        let scope = self
+            .operand(DISubprogramOperand::Scope)
+            .ok_or("function debug information has no scope")?;
+        // These are the metadata kinds accepted by LLVM's DIScope::classof.
+        let is_scope = matches!(
+            unsafe { LLVMGetMetadataKind(scope) },
+            LLVMMetadataKind::LLVMDIBasicTypeMetadataKind
+                | LLVMMetadataKind::LLVMDIFixedPointTypeMetadataKind
+                | LLVMMetadataKind::LLVMDIStringTypeMetadataKind
+                | LLVMMetadataKind::LLVMDISubrangeTypeMetadataKind
+                | LLVMMetadataKind::LLVMDIDerivedTypeMetadataKind
+                | LLVMMetadataKind::LLVMDICompositeTypeMetadataKind
+                | LLVMMetadataKind::LLVMDISubroutineTypeMetadataKind
+                | LLVMMetadataKind::LLVMDIFileMetadataKind
+                | LLVMMetadataKind::LLVMDICompileUnitMetadataKind
+                | LLVMMetadataKind::LLVMDISubprogramMetadataKind
+                | LLVMMetadataKind::LLVMDILexicalBlockMetadataKind
+                | LLVMMetadataKind::LLVMDILexicalBlockFileMetadataKind
+                | LLVMMetadataKind::LLVMDINamespaceMetadataKind
+                | LLVMMetadataKind::LLVMDICommonBlockMetadataKind
+                | LLVMMetadataKind::LLVMDIModuleMetadataKind
+        );
+        if !is_scope {
+            return Err("function debug information scope is not a DIScope");
         }
+        Ok(scope)
     }
 
-    pub(crate) fn unit(&self) -> Option<LLVMMetadataRef> {
-        unsafe {
-            let operand = LLVMGetOperand(self.value_ref, DISubprogramOperand::Unit as u32);
-            (!operand.is_null()).then(|| LLVMValueAsMetadata(operand))
-        }
+    pub(crate) fn unit(&self) -> Result<Option<LLVMMetadataRef>, &'static str> {
+        self.typed_operand(
+            DISubprogramOperand::Unit,
+            LLVMMetadataKind::LLVMDICompileUnitMetadataKind,
+            "function debug information unit is not a compile unit",
+        )
     }
 
     pub(crate) fn set_unit(&mut self, unit: LLVMMetadataRef) {
@@ -307,11 +363,12 @@ impl DISubprogram<'_> {
         };
     }
 
-    pub(crate) fn retained_nodes(&self) -> Option<LLVMMetadataRef> {
-        unsafe {
-            let nodes = LLVMGetOperand(self.value_ref, DISubprogramOperand::RetainedNodes as u32);
-            (!nodes.is_null()).then(|| LLVMValueAsMetadata(nodes))
-        }
+    pub(crate) fn retained_nodes(&self) -> Result<Option<LLVMMetadataRef>, &'static str> {
+        self.typed_operand(
+            DISubprogramOperand::RetainedNodes,
+            LLVMMetadataKind::LLVMMDTupleMetadataKind,
+            "function debug information retained nodes are not a tuple",
+        )
     }
 
     pub(crate) fn set_retained_nodes(&mut self, nodes: LLVMMetadataRef) {
